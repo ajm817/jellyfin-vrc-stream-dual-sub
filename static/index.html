@@ -949,6 +949,10 @@
                     const subtitleOptions = (data.subtitle_streams || []).map(s =>
                         `<option value="${s.index}" ${s.index === data.default_subtitle ? 'selected' : ''}>${s.title || s.language}</option>`
                     ).join('');
+                    const dualSubtitleStreams = (data.subtitle_streams || []).filter(s => s.is_text);
+                    const secondarySubtitleOptions = dualSubtitleStreams.map(s =>
+                        `<option value="${s.index}">${s.title || s.language}</option>`
+                    ).join('');
 
                     const profilesResponse = await fetch(`${baseUrl}/profiles`);
                     const profilesData = await profilesResponse.json();
@@ -970,7 +974,7 @@
                                 ${subtitleOptions}
                             </select>
                         </div>
-                        ${((data.subtitle_streams || []).length >= 2) ? `
+                        ${(dualSubtitleStreams.length >= 2) ? `
                         <div class="stream-select">
                             <label>Secondary Subtitle Track (optional):</label>
                             <select id="subtitle2-${mediaId}" onchange="updateUrls('${mediaId}')">
