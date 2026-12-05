@@ -584,7 +584,21 @@ def cleanup_idle_streams():
         del active_streams[stream_key]
         print(f"Removed idle stream: {stream_key}")
 
-    return len(streams_to_remove)
+    # Dual-subtitle VOD outputs use their own process/cache registry.
+    dual_registry = globals().get("dual_streams", {})
+    dual_removed = []
+    for stream_key, info in list(dual_registry.items()):
+        if current_time - info.get("last_accessed", current_time) > settings.stream_idle_timeout:
+            process = info.get("process")
+            if process and process.returncode is None:
+                process.kill()
+            cache_path = Path(info.get("output_dir", Path(settings.cache_dir) / stream_key))
+            if cache_path.exists():
+                shutil.rmtree(cache_path, ignore_errors=True)
+            dual_removed.append(stream_key)
+            del dual_registry[stream_key]
+
+    return len(streams_to_remove) + len(dual_removed)
 
 
 def cleanup_by_size():
@@ -1518,6 +1532,18 @@ async def list_streams():
 @app.delete("/streams/{stream_key}")
 async def delete_stream(stream_key: str):
     """Manually stop and cleanup a stream"""
+    if stream_key in dual_streams:
+        info = dual_streams.pop(stream_key)
+        process = info.get("process")
+        if process and process.returncode is None:
+            process.kill()
+        cache_path = Path(info.get("output_dir", Path(settings.cache_dir) / stream_key))
+        if cache_path.exists():
+            shutil.rmtree(cache_path, ignore_errors=True)
+        await broadcast_stats()
+        await broadcast_streams_update()
+        return {"status": "deleted", "stream_key": stream_key}
+
     if stream_key not in active_streams:
         raise HTTPException(status_code=404, detail="Stream not found")
 
