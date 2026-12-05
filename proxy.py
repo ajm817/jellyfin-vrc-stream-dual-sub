@@ -21,6 +21,8 @@ import urllib.request
 import urllib.parse
 import urllib.error
 import json
+import subprocess
+from dual_subtitles import build_ass
 
 
 class Settings(BaseSettings):
@@ -1184,14 +1186,158 @@ async def _get_stream_playlist(m: str, audio: Optional[int], subtitle: Optional[
     )
 
 
+
+# Separate FFmpeg pipeline for dual-subtitle VOD. The original single-subtitle
+# Jellyfin HLS path remains unchanged.
+dual_streams = {}
+
+
+def _fetch_subtitle_srt(media_id: str, media_source_id: str, index: int) -> str:
+    url = (
+        f"{settings.jellyfin_url}/Videos/{media_id}/{media_source_id}/"
+        f"Subtitles/{index}/Stream.srt"
+    )
+    with jellyfin_request(url, timeout=180.0) as response:
+        return response.read().decode("utf-8-sig", errors="replace")
+
+
+async def _start_dual_vod(media_id: str, audio: Optional[int], primary: int,
+                          secondary: int, profile_id: Optional[str]):
+    if primary == secondary:
+        raise HTTPException(status_code=400, detail="Choose two different subtitle tracks")
+    profile_id = profile_id or "high"
+    profile = get_profile(profile_id)
+    item = get_item_info(media_id)
+    source = (item.get("MediaSources") or [{}])[0]
+    source_id = source.get("Id")
+    streams = source.get("MediaStreams", [])
+    by_index = {s.get("Index"): s for s in streams}
+    for index in (primary, secondary):
+        stream = by_index.get(index)
+        if not stream or stream.get("Type") != "Subtitle":
+            raise HTTPException(status_code=400, detail=f"Subtitle track {index} is not available")
+        codec = str(stream.get("Codec", "")).lower()
+        if stream.get("IsTextSubtitleStream") is False or codec in {
+            "pgs", "pgssub", "dvd_subtitle", "dvb_subtitle", "vobsub"
+        }:
+            raise HTTPException(status_code=400, detail="Dual subtitles require text-based subtitle tracks")
+    if audio is None:
+        audio, _ = find_best_streams(item)
+    if audio is None:
+        raise HTTPException(status_code=400, detail="No audio track is available")
+    if not source_id:
+        raise HTTPException(status_code=500, detail="Jellyfin did not return a media source ID")
+
+    stream_key = f"{media_id}_{audio}_{primary}_{secondary}_dual_vod_{profile_id}"
+    output_dir = Path(settings.cache_dir) / stream_key
+    playlist_path = output_dir / "index.m3u8"
+    if stream_key not in dual_streams or not playlist_path.exists():
+        output_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            primary_srt, secondary_srt = await asyncio.gather(
+                asyncio.to_thread(_fetch_subtitle_srt, media_id, source_id, primary),
+                asyncio.to_thread(_fetch_subtitle_srt, media_id, source_id, secondary),
+            )
+            ass_path = output_dir / "combined.ass"
+            ass_path.write_text(build_ass(primary_srt, secondary_srt), encoding="utf-8")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Could not extract both subtitle tracks: {exc}")
+
+        source_url = (
+            f"{settings.jellyfin_url}/Videos/{media_id}/stream"
+            f"?static=true&MediaSourceId={urllib.parse.quote(str(source_id))}"
+        )
+        source_url += f"&AudioStreamIndex={audio}"
+        auth_header = f'Authorization: MediaBrowser Token="{settings.jellyfin_api_key}"'
+        vf = f"subtitles=filename={ass_path}:fontsdir=/usr/share/fonts/truetype/dejavu"
+        command = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-headers", auth_header + "\r\n",
+            "-i", source_url,
+            "-map", "0:v:0", "-map", f"0:{audio}",
+            "-vf", vf,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+            "-maxrate", str(profile.video_bitrate), "-bufsize", str(profile.video_bitrate * 2),
+            "-pix_fmt", "yuv420p", "-profile:v", profile.h264_profile,
+            "-level", profile.h264_level,
+            "-c:a", "aac", "-b:a", str(profile.audio_bitrate), "-ac", "2",
+            "-f", "hls", "-hls_time", "4", "-hls_list_size", "0",
+            "-hls_playlist_type", "vod", "-hls_segment_type", "mpegts",
+            "-hls_segment_filename", str(output_dir / "seg_%05d.ts"),
+            str(playlist_path),
+        ]
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command, stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE
+            )
+            dual_streams[stream_key] = {
+                "process": process, "media_id": media_id, "audio": audio,
+                "subtitle": primary, "subtitle2": secondary, "mode": "dual_vod",
+                "profile_id": profile_id, "created_at": time.time(),
+                "last_accessed": time.time(), "output_dir": str(output_dir),
+            }
+            try:
+                _stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=1800)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
+                dual_streams.pop(stream_key, None)
+                raise HTTPException(status_code=504, detail="Dual-subtitle transcode timed out")
+            if process.returncode != 0:
+                error = stderr.decode("utf-8", errors="replace")[-1200:]
+                dual_streams.pop(stream_key, None)
+                raise HTTPException(status_code=502, detail=f"FFmpeg dual-subtitle transcode failed: {error}")
+        except FileNotFoundError:
+            raise HTTPException(status_code=500, detail="FFmpeg is missing from the container")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            dual_streams.pop(stream_key, None)
+            raise HTTPException(status_code=500, detail=f"Could not start dual-subtitle transcode: {exc}")
+
+    if not playlist_path.exists():
+        raise HTTPException(status_code=502, detail="FFmpeg did not produce an HLS playlist")
+    return PlainTextResponse(
+        playlist_path.read_text(encoding="utf-8"),
+        media_type="application/vnd.apple.mpegurl",
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
+
+
+@app.get("/dual/{stream_key}/{filename}")
+async def get_dual_vod_file(stream_key: str, filename: str):
+    info = dual_streams.get(stream_key)
+    if not info:
+        raise HTTPException(status_code=404, detail="Dual-subtitle stream not found")
+    if filename != "index.m3u8" and not re.fullmatch(r"seg_\d{5}\.ts", filename):
+        raise HTTPException(status_code=404, detail="Invalid HLS file")
+    path = Path(info["output_dir"]) / filename
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="HLS file not ready")
+    info["last_accessed"] = time.time()
+    return FileResponse(
+        path,
+        media_type="application/vnd.apple.mpegurl" if filename.endswith(".m3u8") else "video/mp2t",
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
+
+
 @app.get("/vod.m3u8")
 async def get_vod_playlist(
     m: str = Query(..., description="Media ID"),
     audio: Optional[int] = Query(None, description="Audio stream index"),
     subtitle: Optional[int] = Query(None, description="Subtitle stream index"),
     profile: Optional[str] = Query(None, description="Quality profile ID (defaults to 'high')"),
+    subtitle2: Optional[int] = Query(None, description="Secondary subtitle stream index"),
 ):
     """Get VOD HLS playlist (seekable, full video)"""
+    if subtitle2 is not None:
+        if subtitle is None:
+            raise HTTPException(status_code=400, detail="Select a primary subtitle first")
+        return await _start_dual_vod(m, audio, subtitle, subtitle2, profile)
     return await _get_stream_playlist(m, audio, subtitle, "vod", profile)
 
 
@@ -1201,8 +1347,11 @@ async def get_live_playlist(
     audio: Optional[int] = Query(None, description="Audio stream index"),
     subtitle: Optional[int] = Query(None, description="Subtitle stream index"),
     profile: Optional[str] = Query(None, description="Quality profile ID (defaults to 'high')"),
+    subtitle2: Optional[int] = Query(None, description="Secondary subtitle stream index"),
 ):
     """Get live HLS playlist (real-time streaming)"""
+    if subtitle2 is not None:
+        raise HTTPException(status_code=400, detail="Dual subtitles are currently VOD-only")
     return await _get_stream_playlist(m, audio, subtitle, "live", profile)
 
 
