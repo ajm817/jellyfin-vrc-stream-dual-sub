@@ -1300,8 +1300,14 @@ async def _start_dual_vod(media_id: str, audio: Optional[int], primary: int,
 
     if not playlist_path.exists():
         raise HTTPException(status_code=502, detail="FFmpeg did not produce an HLS playlist")
+    playlist = playlist_path.read_text(encoding="utf-8")
+    rewritten_lines = []
+    for line in playlist.splitlines():
+        if line and not line.startswith("#"):
+            line = f"/dual/{stream_key}/{Path(line).name}"
+        rewritten_lines.append(line)
     return PlainTextResponse(
-        playlist_path.read_text(encoding="utf-8"),
+        "\n".join(rewritten_lines) + "\n",
         media_type="application/vnd.apple.mpegurl",
         headers={"Access-Control-Allow-Origin": "*"},
     )
