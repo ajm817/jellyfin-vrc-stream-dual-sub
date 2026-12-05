@@ -27,6 +27,18 @@ class SubtitleParsingTests(unittest.TestCase):
         self.assertIn(",Primary,,0,0,0,,English", result)
         self.assertIn(",Secondary,,0,0,0,,日本語", result)
 
+    def test_events_are_sorted_by_numeric_time(self):
+        primary = (
+            "1\n10:00:00,000 --> 10:00:01,000\nLater\n\n"
+            "2\n02:00:00,000 --> 02:00:01,000\nEarlier\n"
+        )
+        result = build_ass(primary, "")
+        dialogue_lines = [
+            line for line in result.splitlines() if line.startswith("Dialogue:")
+        ]
+        self.assertIn("Earlier", dialogue_lines[0])
+        self.assertIn("Later", dialogue_lines[1])
+
     def test_empty_tracks_are_rejected(self):
         with self.assertRaises(ValueError):
             build_ass("", "")
