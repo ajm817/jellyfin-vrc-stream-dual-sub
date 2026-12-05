@@ -921,6 +921,7 @@ async def get_media_streams(media_id: str):
                     'language': stream.get('Language', 'und'),
                     'title': stream.get('DisplayTitle', ''),
                     'codec': stream.get('Codec', ''),
+                    'is_text': stream.get('IsTextSubtitleStream', str(stream.get('Codec', '')).lower() in {'subrip', 'srt', 'ass', 'ssa', 'webvtt', 'vtt', 'mov_text', 'ttml'}),
                 })
 
         # Get default selections
