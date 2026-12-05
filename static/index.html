@@ -964,12 +964,21 @@
                             </select>
                         </div>
                         <div class="stream-select">
-                            <label>Subtitle Track:</label>
+                            <label>Primary Subtitle Track:</label>
                             <select id="subtitle-${mediaId}" onchange="updateUrls('${mediaId}')">
                                 <option value="">None</option>
                                 ${subtitleOptions}
                             </select>
                         </div>
+                        ${((data.subtitle_streams || []).length >= 2) ? `
+                        <div class="stream-select">
+                            <label>Secondary Subtitle Track (optional):</label>
+                            <select id="subtitle2-${mediaId}" onchange="updateUrls('${mediaId}')">
+                                <option value="">None</option>
+                                ${subtitleOptions}
+                            </select>
+                            <small style="color:#666;">Both tracks are burned into VOD video. Text-based subtitles only.</small>
+                        </div>` : ''}
                         <div class="stream-select">
                             <label>Quality Profile:</label>
                             <select id="profile-${mediaId}" onchange="updateUrls('${mediaId}')">
@@ -1015,19 +1024,20 @@
 
             const audio = audioSelect?.value || '';
             const subtitle = subtitleSelect?.value || '';
+            const subtitle2 = document.getElementById(`subtitle2-${mediaId}`)?.value || '';
             const profile = profileSelect?.value || 'high';
 
-            // Build VOD URL
             let vodUrl = `${baseUrl}/vod.m3u8?m=${mediaId}`;
             if (audio) vodUrl += `&audio=${audio}`;
             if (subtitle) vodUrl += `&subtitle=${subtitle}`;
-            if (profile && profile !== 'high') vodUrl += `&profile=${profile}`;  // Only add if not default
+            if (subtitle2) vodUrl += `&subtitle2=${subtitle2}`;
+            if (profile && profile !== 'high') vodUrl += `&profile=${profile}`;
 
-            // Build Live URL
             let liveUrl = `${baseUrl}/live.m3u8?m=${mediaId}`;
             if (audio) liveUrl += `&audio=${audio}`;
             if (subtitle) liveUrl += `&subtitle=${subtitle}`;
-            if (profile && profile !== 'high') liveUrl += `&profile=${profile}`;  // Only add if not default
+            if (profile && profile !== 'high') liveUrl += `&profile=${profile}`;
+            if (subtitle2) liveUrl = 'Dual subtitles are VOD-only';
 
             // Update divs
             const vodDiv = document.getElementById(`vod-url-${mediaId}`);
