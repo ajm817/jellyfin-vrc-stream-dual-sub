@@ -5,7 +5,6 @@ from __future__ import annotations
 import html
 import re
 from dataclasses import dataclass
-from typing import Iterable
 
 
 _TIME_RE = re.compile(
@@ -108,8 +107,13 @@ Style: Secondary,Arial,44,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,10
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-    events = [_dialogue(cue, "Primary") for cue in primary]
-    events.extend(_dialogue(cue, "Secondary") for cue in secondary)
-    # Keep simultaneous dialogue deterministic for libass.
-    events.sort(key=lambda line: (line.split(",", 3)[1], line.split(",", 3)[2]))
+    # Sort by numeric milliseconds, not formatted timestamp strings (which
+    # would place 10-hour cues before 2-hour cues).
+    timed_events = [
+        (cue, "Primary", 0) for cue in primary
+    ] + [
+        (cue, "Secondary", 1) for cue in secondary
+    ]
+    timed_events.sort(key=lambda event: (event[0].start, event[0].end, event[2]))
+    events = [_dialogue(cue, style) for cue, style, _priority in timed_events]
     return header + "\n".join(events) + "\n"
