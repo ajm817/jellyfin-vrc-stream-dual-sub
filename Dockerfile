@@ -1,21 +1,20 @@
 FROM python:3.11-slim
 
-# Set working directory
 WORKDIR /app
 
-# Copy requirements and install dependencies
+# FFmpeg with libass is required only for the optional dual-subtitle VOD path.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application code
 COPY proxy.py .
+COPY dual_subtitles.py .
 COPY static/ ./static/
 
-# Create cache directory
 RUN mkdir -p /tmp/hls-cache && chmod 777 /tmp/hls-cache
 
-# Expose port
 EXPOSE 8000
-
-# Run the application
 CMD ["python", "proxy.py"]
